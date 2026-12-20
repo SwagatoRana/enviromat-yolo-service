@@ -1,22 +1,49 @@
 import io
+import json
 import os
-from fastapi import FastAPI, UploadFile, File, HTTPException, Header
-from PIL import Image
-from ultralytics import YOLO
 
+import numpy as np
+import onnxruntime as ort
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from PIL import Image
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # protects the 512 MB limit from huge uploads
+
+with open("classes.json") as f:
+    meta = json.load(f)
+CLASSES = meta["classes"]
+S = meta["img_size"]
+MEAN = np.array(meta["mean"], dtype=np.float32).reshape(3, 1, 1)
+STD = np.array(meta["std"], dtype=np.float32).reshape(3, 1, 1)
+
+opts = ort.SessionOptions()
+opts.intra_op_num_threads = 1
+opts.enable_cpu_mem_arena = False  # don't let ONNX Runtime pre-reserve memory
+opts.enable_mem_pattern = False
+session = ort.InferenceSession("model_int8.onnx", opts, providers=["CPUExecutionProvider"])
+INPUT_NAME = session.get_inputs()[0].name
+
+API_SECRET = os.environ.get("API_SECRET")
 app = FastAPI(title="EnviroMat Waste Classifier")
 
-# Loads the pretrained model once when the server starts (not on every request)
-model = YOLO("best_model.pt")
 
-# Optional shared secret so random people on the internet can't hit your model for free.
-# Leave API_SECRET unset locally; set it once you deploy.
-API_SECRET = os.environ.get("API_SECRET")
+def preprocess(img: Image.Image) -> np.ndarray:
+    # Same as training eval_tf: Resize((S, S)) -> ToTensor -> Normalize(MEAN, STD)
+    img = img.resize((S, S), Image.BILINEAR)
+    arr = np.asarray(img, dtype=np.float32).transpose(2, 0, 1) / 255.0
+    return ((arr - MEAN) / STD)[None].astype(np.float32)
+
+
+def classify(arr: np.ndarray):
+    logits = session.run(None, {INPUT_NAME: arr})[0][0]
+    e = np.exp(logits - logits.max())
+    return e / e.sum()
 
 
 @app.get("/")
 def health():
-    return {"status": "ok", "classes": model.names}
+    return {"status": "ok", "classes": CLASSES}
 
 
 @app.post("/predict")
@@ -24,19 +51,16 @@ async def predict(file: UploadFile = File(...), x_api_key: str = Header(default=
     if API_SECRET and x_api_key != API_SECRET:
         raise HTTPException(status_code=401, detail="Invalid API key")
 
-    image_bytes = await file.read()
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Image too large (max 10 MB)")
     try:
-        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        img = Image.open(io.BytesIO(data))
+        img.draft("RGB", (S * 2, S * 2))  # JPEG: decode at reduced size, saves memory
+        img = img.convert("RGB")
     except Exception:
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid image")
 
-    results = model.predict(image, verbose=False)
-    r = results[0]
-
-    # Classification models return probabilities per class (r.probs),
-    # not bounding boxes (r.boxes) like the old detection model did.
-    top1_index = r.probs.top1
-    confidence = round(r.probs.top1conf.item(), 4)
-    label = model.names[top1_index]
-
-    return {"label": label, "confidence": confidence}
+    probs = await run_in_threadpool(lambda: classify(preprocess(img)))
+    top = int(probs.argmax())
+    return {"label": CLASSES[top], "confidence": round(float(probs[top]), 4)}
